@@ -623,3 +623,29 @@ table.tbl tbody tr.row-sel:hover{background:#dfe8fe}
   margin-top:10px;padding:9px 12px;border-radius:9px;
   background:#fdf8ec;border:1px solid #f2e6c8;color:#7a5c12;font-size:12.5px;
 }
+
+/* ============ 排期看板：宽屏左右分栏（左月历 / 右当日详情）============
+   容器够宽时左右排布，月历缩一号但整月一眼看全；
+   宽度不够（＜980px，接近手机的用法）自动落回上下排布，
+   月历在上、详情在下，和原来的手机体验一致。 */
+.board-split{display:flex;gap:16px;align-items:flex-start}
+.board-left{flex:1 1 auto;min-width:0}
+.board-right{flex:0 0 390px;min-width:300px;position:sticky;top:12px}
+.board-right > .card:first-child{margin-top:0}
+/* 分栏时月历缩一号：不强制横向滚动，整月都在视野里 */
+.board-split .cal-grid{min-width:0}
+.board-split .cal-cell{min-height:80px;padding:5px 5px 6px;gap:3px}
+.board-split .cal-scroll{padding:0 12px}
+.board-split .cal-toolbar{padding:12px 12px 10px;flex-wrap:wrap}
+.board-split .evt{font-size:10.5px;padding:1px 5px}
+.board-split .cal-off{font-size:9.5px}
+
+@media (max-width:980px){
+  .board-split{display:block}
+  .board-left{width:100%}
+  .board-right{position:static;width:100%;min-width:0;margin-top:16px}
+  .board-split .cal-grid{min-width:700px}
+  .board-split .cal-cell{min-height:96px;padding:7px}
+  .board-split .evt{font-size:11.5px;padding:2px 6px}
+  .board-split .cal-off{font-size:10px}
+}

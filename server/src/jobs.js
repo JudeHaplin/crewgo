@@ -5,7 +5,8 @@
  *   · 每日汇总：每天 DIGEST_HOUR 点给统筹发一封，一天只发一封
  * 两个都幂等：靠 appointments.reminded_at 和 settings.last_digest_date 去重。
  */
-const { raw } = require('./store');
+const store = require('./store');
+const { raw } = store;
 const mailer = require('./mailer');
 const autobackup = require('./autobackup');
 
@@ -118,7 +119,6 @@ async function runReminders(teamId) {
     return total;
   }
   const s = settings(teamId);
-  if (s.notify_enabled === 0) return 0;
   mailer.rollover(teamId);
   const today = ymd(new Date());
   const t = new Date(); t.setDate(t.getDate() + 1);
@@ -129,20 +129,23 @@ async function runReminders(teamId) {
   ).all(teamId, today, tomorrow);
   if (!due.length) return 0;
 
-  const emailOn = s.email_enabled === 1 && mailer.configured(teamId);
+  const mailOn = mailer.configured(teamId);
   let sent = 0;
 
   for (const a of due) {
     const tech = a.tech_id ? raw().prepare('SELECT * FROM profiles WHERE id = ?').get(a.tech_id) : null;
+    // 每人自己的开关：微信/站内、邮件都可以单独关，互不影响
+    const us = tech ? store.userSettings(tech.id) : { notify_enabled: 1, email_enabled: 0, pushplus_token: null };
+    const wantPush = Number(us.notify_enabled) !== 0;
     const when = a.visit_date === today ? '今天' : '明天';
     let did = false;
 
-    const token = (tech && tech.push_token) || s.pushplus_token || '';
+    const token = wantPush ? ((tech && tech.push_token) || us.pushplus_token || s.pushplus_token || '') : '';
     if (token) {
       const ok = await sendPush(token, when + '上门 · ' + (a.tech_name || '待分配'), apptText(a));
       if (ok) did = true;
     }
-    if (tech && isEmail(tech.email) && emailOn) {
+    if (wantPush && tech && isEmail(tech.email) && mailOn && Number(us.email_enabled) === 1) {
       const r = await mailer.send(teamId, {
         to: tech.email,
         toName: tech.name,
@@ -163,7 +166,7 @@ async function runReminders(teamId) {
       });
       if (r.ok) did = true;
     }
-    if (tech && tech.user_id) {
+    if (wantPush && tech && tech.user_id) {
       try {
         raw().prepare('INSERT INTO notifications (team_id, owner_id, appointment_id, title, body) VALUES (?,?,?,?,?)')
           .run(teamId, tech.user_id, a.id, when + '上门 · ' + (a.tech_name || ''), apptText(a));
@@ -177,32 +180,8 @@ async function runReminders(teamId) {
   return sent;
 }
 
-/* ---------- 每日汇总 ---------- */
-async function runDigest(teamId) {
-  if (!teamId) {
-    let any = false;
-    for (const t of teamsWithSettings()) {
-      const ok = await runDigest(t.team_id);
-      if (ok) any = true;
-    }
-    return any;
-  }
-  const s = settings(teamId);
-  if (s.email_enabled !== 1) return false;
-  mailer.rollover(teamId);
-  if (!mailer.configured(teamId) || !isEmail(s.digest_email)) return false;
-
-  const today = ymd(new Date());
-  if (s.last_digest_date === today) return false;
-
-  const list = raw().prepare(
-    "SELECT * FROM appointments WHERE team_id = ? AND visit_date = ? AND status <> '已取消' ORDER BY time_slot, tech_name"
-  ).all(teamId, today);
-  if (!list.length) {
-    raw().prepare('UPDATE settings SET last_digest_date = ? WHERE team_id = ?').run(today, teamId);
-    return false;
-  }
-
+/* ---------- 每日汇总（每人一份，发给自己的邮箱） ---------- */
+function digestBody(list) {
   const groups = {};
   list.forEach(a => { const k = a.tech_name || '待分配'; (groups[k] = groups[k] || []).push(a); });
   let body = '<div style="margin:14px 0 0;color:#4b5563;font-size:14px">共 <b>' + list.length + '</b> 单，' + Object.keys(groups).length + ' 人出工。</div>';
@@ -217,23 +196,72 @@ async function runDigest(teamId) {
       ((a.contact_name || a.contact_phone) ? '<div style="font-size:12px;color:#9aa1ad;margin-top:3px">预约人：' + esc([(a.contact_name || ''), a.contact_phone].join(' ').trim()) + '</div>' : '') +
       '</div>').join('');
   });
+  return body;
+}
 
-  const r = await mailer.send(teamId, {
-    to: s.digest_email,
-    toName: '统筹',
-    owner: 'system',
-    teamId: teamId,
-    kind: 'digest',
-    subject: '【今日派单】' + today + ' · 共 ' + list.length + ' 单',
-    html: mailHtml({ title: dayLabel(today) + ' 派单汇总', bodyHtml: body, foot: '每天定时发一封，由 NAS 上的速派服务自动发出。' })
-  });
-  if (r.ok) raw().prepare('UPDATE settings SET last_digest_date = ? WHERE team_id = ?').run(today, teamId);
-  return r.ok;
+/**
+ * 发今日汇总。profileId 传了就只处理那个人（手动「发今日汇总」用），
+ * 不传就遍历团队里所有开着汇总的人 —— 每人发到自己的邮箱，各自去重。
+ * opts.force = true 时忽略「几点发」和「今天已经发过」。
+ */
+async function runDigest(teamId, profileId, opts) {
+  opts = opts || {};
+  if (!teamId) {
+    let any = false;
+    for (const t of teamsWithSettings()) {
+      const ok = await runDigest(t.team_id, null, opts);
+      if (ok) any = true;
+    }
+    return any;
+  }
+  mailer.rollover(teamId);
+  if (!mailer.configured(teamId)) return false;
+
+  const today = ymd(new Date());
+  const list = raw().prepare(
+    "SELECT * FROM appointments WHERE team_id = ? AND visit_date = ? AND status <> '已取消' ORDER BY time_slot, tech_name"
+  ).all(teamId, today);
+  const users = profileId
+    ? raw().prepare('SELECT * FROM profiles WHERE id = ? AND team_id = ?').all(String(profileId), teamId)
+    : raw().prepare('SELECT * FROM profiles WHERE team_id = ? AND active = 1').all(teamId);
+
+  const body = list.length ? digestBody(list) : '';
+  let sent = 0;
+  for (const u of users) {
+    const us = store.userSettings(u.id);
+    if (!opts.force && Number(us.digest_enabled) !== 1) continue;
+    if (Number(us.email_enabled) !== 1) continue;
+    if (!isEmail(u.email)) continue;
+    if (!u.email_verified_at) continue;          // 没验证的地址不发，避免退信
+    if (!opts.force) {
+      if (us.last_digest_date === today) continue;
+      const hour = Number(us.digest_hour === null || us.digest_hour === undefined ? 8 : us.digest_hour);
+      if (new Date().getHours() < hour) continue;
+    }
+    if (!list.length) {
+      // 今天没单：也记一下，免得每 5 分钟来查一次
+      if (!opts.force) store.saveUserSettings(u.id, { last_digest_date: today });
+      continue;
+    }
+    const r = await mailer.send(teamId, {
+      to: u.email,
+      toName: u.name,
+      owner: u.id,
+      teamId: teamId,
+      kind: 'digest',
+      subject: '【今日派单】' + today + ' · 共 ' + list.length + ' 单',
+      html: mailHtml({ title: dayLabel(today) + ' 派单汇总', bodyHtml: body, foot: '每天定时发一封，由速派自动发出。' })
+    });
+    if (r.ok) {
+      store.saveUserSettings(u.id, { last_digest_date: today });
+      sent++;
+    }
+  }
+  return sent > 0;
 }
 
 let timer = null;
 function start(log) {
-  const digestHour = Number(process.env.DIGEST_HOUR || 8);
   if (timer) clearInterval(timer);
   const tick = async () => {
     try {
@@ -241,10 +269,9 @@ function start(log) {
       if (n > 0 && log) log('出发提醒已推送 ' + n + ' 条');
     } catch (e) { if (log) log('提醒任务出错：' + e.message); }
     try {
-      if (new Date().getHours() >= digestHour) {
-        const ok = await runDigest();
-        if (ok && log) log('每日汇总已发送');
-      }
+      // 每个人自己的汇总时间由 runDigest 内部判断，这里每轮都看一下
+      const ok = await runDigest();
+      if (ok && log) log('每日汇总已发送');
     } catch (e) { if (log) log('汇总任务出错：' + e.message); }
     try {
       await autobackup.tick(log);
@@ -252,7 +279,7 @@ function start(log) {
   };
   setTimeout(tick, 20 * 1000);
   timer = setInterval(tick, 5 * 60 * 1000);
-  if (log) log('定时任务已启动（汇总时间 ' + digestHour + ':00，每 5 分钟检查一次）');
+  if (log) log('定时任务已启动（每日汇总按个人设置的时间发，每 5 分钟检查一次）');
 }
 
 module.exports = { start, runReminders, runDigest, sendPush, sendMail, mailHtml, mailCfg, mailReady };

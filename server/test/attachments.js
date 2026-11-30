@@ -37,7 +37,7 @@ async function upload(token, name, buf, apptId, mime) {
 }
 
 (async () => {
-  console.log('\n[1] 建团队：统筹 + 维修工 + 预约人');
+  console.log('\n[1] 建团队：统筹 + 维修人员 + 预约人');
   const setup = await api('/api/auth/setup', { name: '王建国', pin: '123456', phone: '13800000001' });
   const admin = setup.json.token;
   const teamCode = setup.json.team.code;
@@ -80,7 +80,7 @@ async function upload(token, name, buf, apptId, mime) {
   console.log('\n[3] 上传附件（选择 / 拖拽 / 粘贴最终都走这个接口）');
   const img = Buffer.from('89504E470D0A1A0A0000000D49484452', 'hex'); // 一段假的 PNG 头
   const up = await upload(tech, '现场照片.png', img, appt.id, 'image/png');
-  ok(up.status === 200 && up.json.id, '维修工给这条单传了附件', up.json);
+  ok(up.status === 200 && up.json.id, '维修人员给这条单传了附件', up.json);
   ok(up.json.name === '现场照片.png', '中文文件名没乱码', up.json.name);
 
   const list = (await db(admin, { table: 'attachments', action: 'select' })).json.data;
@@ -112,14 +112,14 @@ async function upload(token, name, buf, apptId, mime) {
     values: { address: '偷偷改地址' },
     filters: [{ op: 'eq', col: 'id', val: appt.id }]
   });
-  ok(editByTech.status === 403, '维修工改内容被拒', editByTech.json);
+  ok(editByTech.status === 403, '维修人员改内容被拒', editByTech.json);
 
   const mark = await db(tech, {
     table: 'appointments', action: 'update',
     values: { status: '已确认' },
     filters: [{ op: 'eq', col: 'id', val: appt.id }]
   });
-  ok(mark.status === 200 && mark.json.data[0].status === '已确认', '维修工可以标记状态');
+  ok(mark.status === 200 && mark.json.data[0].status === '已确认', '维修人员可以标记状态');
   ok(mark.json.data[0].updater_name === '张工', '记录了改动人', mark.json.data[0].updater_name);
   ok(!!mark.json.data[0].updated_at, '记录了改动时间', mark.json.data[0].updated_at);
 
@@ -139,7 +139,7 @@ async function upload(token, name, buf, apptId, mime) {
     filters: [{ op: 'eq', col: 'id', val: appt2.id }]
   });
   ok(cancelByTech.status === 200 && cancelByTech.json.data[0].status === '已取消',
-    '维修工把这条单标记为已取消', cancelByTech.json);
+    '维修人员把这条单标记为已取消', cancelByTech.json);
 
   console.log('\n[7] 预约人可以取消自己的');
   const cancelByOwner = await db(req, {

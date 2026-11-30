@@ -41,7 +41,7 @@ const db = (token, q) => api('/api/db', q, token);
   ok(me.json.team && me.json.team.name.indexOf('王建国') >= 0, '默认团队名用管理员名字：' + (me.json.team && me.json.team.name));
 
   const techLogin = await api('/api/auth/login', { name: '周红祥', pin: '5678' });
-  ok(techLogin.status === 200 && techLogin.json.user.team_role === 'member', '普通维修工也在同一团队里，角色是成员');
+  ok(techLogin.status === 200 && techLogin.json.user.team_role === 'member', '普通维修人员也在同一团队里，角色是成员');
   const tech = techLogin.json.token;
   const gone = await api('/api/auth/login', { name: '已离职的张工', pin: '1111' });
   ok(gone.status === 401, '已停用的账号升级后仍然不能登录');

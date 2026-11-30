@@ -1,18 +1,20 @@
 'use strict';
 /**
- * 自动备份到邮箱
+ * 自动备份到邮箱（每个账号自己的设置，互不可见）
  *
  * 为什么要有：自托管最常见的事故不是被攻击，是硬盘坏、误删、误恢复。
  * 每天定时把团队数据打包成附件发到指定邮箱，等于在服务端之外留了一份异地副本，
  * 而且邮箱本身就是「有账号密码就能取回」的最省事归档。
  *
+ * 1.2.21 起设置从团队级 settings 搬到 user_settings（一人一行）：
+ *   · 每个管理员自己定收件邮箱、发送时间、要不要附整库
+ *   · 定时任务逐个账号跑，各自去重（last_backup_date 记在自己那行）
+ *   · 接口只能读写自己的那一行，别人的既看不到也改不了
+ *
  * 附件内容：
  *   · 一定带 团队 JSON（备份里的邮箱授权码 / 微信密钥 / PushPlus token 已脱敏，
  *     换机器后重新填一次即可，避免密钥跟着邮件到处跑）
  *   · 可选   整库 .db（含所有团队、含密钥，属于最高权限数据，只有统筹能开）
- *
- * 一天只发一次：settings.last_backup_date 去重（失败也记账，不反复轰炸邮箱），
- * 想立刻重来用界面上的「立即备份一次」。
  */
 const fs = require('node:fs');
 const store = require('./store');
@@ -30,8 +32,6 @@ const sizeText = n => (n >= 1048576 ? (n / 1048576).toFixed(1) + 'MB' : Math.max
 const safeName = s => String(s || '').replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, '').trim().slice(0, 30) || '团队';
 const esc = v => String(v === null || v === undefined ? '' : v)
   .replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-
-const settingsOf = teamId => raw().prepare('SELECT * FROM settings WHERE team_id = ? ORDER BY id LIMIT 1').get(teamId) || {};
 
 /** 收件邮箱：允许写多个，用逗号 / 分号 / 空格隔开，最多 3 个 */
 function emailsOf(v) {
@@ -62,16 +62,25 @@ function mailHtml(opt) {
     '</div></div>';
 }
 
+/** 取某个人的备份配置（连同他的姓名、团队）；找不到人就抛错 */
+function userOf(profileId) {
+  const p = raw().prepare('SELECT * FROM profiles WHERE id = ?').get(String(profileId || ''));
+  if (!p) throw store.bad('账号不存在');
+  const us = store.userSettings(p.id);
+  return { profile: p, us, teamId: p.team_id ? Number(p.team_id) : null };
+}
+
 /**
- * 立即备份并发送。返回 { ok, to, failed, files, note }
+ * 给某个人做一次备份并发送（收件人、时间、整库开关全用他自己的设置）。
+ * 返回 { ok, to, failed, files, note }
  * 配置不全 / 没有发信账号会抛错（带中文原因）。
  */
-async function runTeam(teamId, opts) {
+async function runFor(profileId, opts) {
   opts = opts || {};
-  teamId = Number(teamId);
-  const s = settingsOf(teamId);
-  const to = emailsOf(s.backup_email);
-  if (!to.length) throw store.bad('还没填收件邮箱（设置 → 数据备份 → 自动备份）');
+  const { profile, us, teamId } = userOf(profileId);
+  if (!teamId) throw store.bad('这个账号还没加入团队，没有可备份的数据');
+  const to = emailsOf(us.backup_email);
+  if (!to.length) throw store.bad('还没填收件邮箱（设置 → 通知 → 自动备份）');
   if (!mailer.configured(teamId)) throw store.bad('还没配好发信邮箱，去「设置 → 通知 → 邮箱服务」配一个 SMTP 账号');
 
   const now = new Date();
@@ -88,7 +97,7 @@ async function runTeam(teamId, opts) {
   // 可选整库文件：含所有团队与密钥，属于最高权限数据（开关只对统筹开放）
   let dbFile = '';
   let dbSkipped = '';
-  if (Number(s.backup_full) === 1) {
+  if (Number(us.backup_full) === 1) {
     dbFile = store.snapshot();
     const dbBuf = fs.readFileSync(dbFile);
     const total = attachments[0].content.length + dbBuf.length;
@@ -109,6 +118,7 @@ async function runTeam(teamId, opts) {
       { k: '团队', v: (payload.team && payload.team.name) || '' },
       { k: '数据量', v: '人员 ' + (counts.profiles || 0) + ' · 项目 ' + (counts.projects || 0) + ' · 预约单 ' + (counts.appointments || 0) },
       { k: '附件', v: attachments.map(a => a.name + '（' + sizeText(a.content.length) + '）').join('、') },
+      { k: '收件人', v: String(profile.name || '') + '（' + String(profile.username || '') + '）' },
       { k: '程序版本', v: payload.version }
     ],
     note: 'JSON 备份里的邮箱授权码、微信 AppSecret、PushPlus token 已清空（换机器后重新填一次即可）；' +
@@ -120,7 +130,7 @@ async function runTeam(teamId, opts) {
   const failed = [];
   for (const addr of to) {
     const r = await mailer.send(teamId, {
-      to: addr, toName: '备份', owner: 'system', teamId: teamId, kind: 'backup',
+      to: addr, toName: profile.name || '备份', owner: profile.id, teamId: teamId, kind: 'backup',
       subject: subject, html: html, attachments: attachments
     });
     if (r.ok) sentTo.push(addr);
@@ -133,12 +143,13 @@ async function runTeam(teamId, opts) {
     : '发送失败：' + (failed[0] || '未知原因');
 
   // 手动发的只记时间/结果，不占用「今天已经自动发过」的名额
+  const stamp = ymd(now) + ' ' + hhmm(now);
   if (opts.manual) {
-    raw().prepare('UPDATE settings SET last_backup_at = ?, last_backup_note = ? WHERE team_id = ?')
-      .run(ymd(now) + ' ' + hhmm(now), note.slice(0, 400), teamId);
+    store.saveUserSettings(profile.id, { last_backup_at: stamp, last_backup_note: note.slice(0, 400) });
   } else {
-    raw().prepare('UPDATE settings SET last_backup_date = ?, last_backup_at = ?, last_backup_note = ? WHERE team_id = ?')
-      .run(ymd(now), ymd(now) + ' ' + hhmm(now), note.slice(0, 400), teamId);
+    store.saveUserSettings(profile.id, {
+      last_backup_date: ymd(now), last_backup_at: stamp, last_backup_note: note.slice(0, 400)
+    });
   }
   // 发送成功就把临时快照删掉，避免 backups/ 每天多一个几 MB 的文件；失败则留着，算本地兜底
   if (dbFile && sentTo.length) {
@@ -148,42 +159,52 @@ async function runTeam(teamId, opts) {
   return { ok: sentTo.length > 0, to: sentTo, failed: failed, note: note, files: attachments.map(a => a.name), bytes: bytes };
 }
 
-/** 这个团队此刻该不该发（纯函数，定时任务和测试都用它判断） */
-function dueNow(s, now) {
-  if (!s || Number(s.auto_backup) !== 1) return false;
-  if (!emailsOf(s.backup_email).length) return false;
-  if (s.last_backup_date === ymd(now)) return false;
-  const hour = Number(s.backup_hour === null || s.backup_hour === undefined ? 3 : s.backup_hour);
+/** 兼容老调用：按团队找到统筹本人，用他自己的设置发 */
+async function runTeam(teamId, opts) {
+  const owner = raw().prepare("SELECT id FROM profiles WHERE team_id = ? AND team_role = 'owner' LIMIT 1").get(Number(teamId));
+  if (!owner) throw store.bad('这个团队还没有统筹管理员');
+  return runFor(owner.id, opts);
+}
+
+/** 这个人此刻该不该发（纯函数，定时任务和测试都用它判断） */
+function dueNow(us, now) {
+  if (!us || Number(us.auto_backup) !== 1) return false;
+  if (!emailsOf(us.backup_email).length) return false;
+  if (us.last_backup_date === ymd(now)) return false;
+  const hour = Number(us.backup_hour === null || us.backup_hour === undefined ? 3 : us.backup_hour);
   return now.getHours() >= hour;
 }
 
-/** 定时入口：每 5 分钟被 jobs 调一次，到点且今天还没发的团队才发 */
+/** 定时入口：每 5 分钟被 jobs 调一次，到点且今天还没发的账号才发 */
 async function tick(log) {
   let rows = [];
   try {
-    rows = raw().prepare('SELECT * FROM settings WHERE auto_backup = 1').all();
+    rows = raw().prepare(
+      'SELECT us.*, p.name AS owner_name, p.active AS p_active FROM user_settings us ' +
+      'LEFT JOIN profiles p ON p.id = us.profile_id WHERE us.auto_backup = 1'
+    ).all();
   } catch (e) {
     return;
   }
   if (!rows.length) return;
   const now = new Date();
   const today = ymd(now);
-  for (const s of rows) {
-    const teamId = Number(s.team_id);
-    if (!teamId) continue;
-    if (!dueNow(s, now)) continue;
+  for (const us of rows) {
+    if (us.p_active === 0) continue;
+    if (!dueNow(us, now)) continue;
     try {
-      const r = await runTeam(teamId);
-      if (log) log('自动备份（团队 ' + teamId + '）：' + r.note);
+      const r = await runFor(us.profile_id);
+      if (log) log('自动备份（' + (us.owner_name || us.profile_id) + '）：' + r.note);
     } catch (e) {
       const msg = ('自动备份失败：' + (e && e.message ? e.message : e)).slice(0, 400);
       try {
-        raw().prepare('UPDATE settings SET last_backup_date = ?, last_backup_at = ?, last_backup_note = ? WHERE team_id = ?')
-          .run(today, today + ' ' + hhmm(new Date()), msg, teamId);
+        store.saveUserSettings(us.profile_id, {
+          last_backup_date: today, last_backup_at: today + ' ' + hhmm(new Date()), last_backup_note: msg
+        });
       } catch (err) { /* ignore */ }
-      if (log) log('自动备份失败（团队 ' + teamId + '）：' + (e && e.message ? e.message : e));
+      if (log) log('自动备份失败（' + us.profile_id + '）：' + (e && e.message ? e.message : e));
     }
   }
 }
 
-module.exports = { runTeam, tick, dueNow, emailsOf, MAX_ATTACH };
+module.exports = { runFor, runTeam, tick, dueNow, emailsOf, MAX_ATTACH };

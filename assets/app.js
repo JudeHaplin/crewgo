@@ -144,6 +144,7 @@
     devices: [],        // 当前账号登录着的设备（设置 → 我的资料里管理）
     devicesAt: 0,       // 上次拉取设备列表的时间，切到「我的资料」时按需刷新
     recover: {},        // 找回密码：账号、掩码邮箱、是否已发验证码
+    my: null,           // 我自己的通知/备份设置（服务端只返回本人那一行）
     about: null,        // 关于页数据（简介 / 更新日志 / 当前账号能看什么、改什么）
     aboutEditing: false,// 关于页是否在编辑态
     sel: {} // 预约单列表里勾选的 id（批量删除/改状态用）
@@ -524,6 +525,9 @@
       state.profile = me;
     }
 
+    // 我自己的通知/备份设置（每人一份，所有人都要拉）
+    try { state.my = await window.__api('/api/my/settings'); } catch (e) { state.my = state.my || null; }
+
     // 管理员顺带拉一下待审申请和微信配置（页面要显示条数/状态）
     if (state.profile && (state.profile.team_role === 'owner' || state.profile.team_role === 'admin')) {
       try {
@@ -770,6 +774,8 @@
         (unassignedNote ? '<span class="hint" style="margin-left:auto">有 ' + unassignedNote + ' 条未分配人员</span>' : '') +
       '</div>' +
 
+      '<div class="board-split">' +
+      '<div class="board-left">' +
       '<div class="card cal-wrap">' +
         '<div class="cal-toolbar">' +
           '<div class="cal-month">' + b.year + ' 年 ' + (b.month + 1) + ' 月<small>' + list.length + ' 项</small></div>' +
@@ -792,7 +798,9 @@
         '</div>' +
       '</div>' +
 
-      '<div class="card" style="margin-top:16px">' +
+      '</div>' +
+      '<div class="board-right">' +
+      '<div class="card">' +
         '<div class="day-head">' +
           '<div class="day-title">' + dayLabel(b.day) + '<span>' + (relDay(b.day) ? relDay(b.day) + ' · ' : '') + dayList.length + ' 项</span></div>' +
           (isTechOnly()
@@ -803,7 +811,9 @@
         (offNames(b.day).length
           ? '<div class="off-note">这天休息：' + esc(offNames(b.day).join('、')) + '（休息的时段不排单）</div>' : '') +
       '</div>' +
-      soonOffHtml();
+      soonOffHtml() +
+      '</div>' +
+      '</div>';
   }
 
   /** 未来两周的休息日：不用翻月历也能看到谁哪天休，全员可见 */
@@ -1190,19 +1200,7 @@
     const usableCount = list.filter(a => a.enabled).length;
     const owner = isOwnerTeam();
 
-    return '<div class="card" style="margin-top:14px"><div class="card-head"><h3 class="card-title">邮件通知</h3>' +
-        '<span class="tag ' + (on && usableCount ? 'tag-已确认' : (usableCount ? 'tag-待确认' : 'tag-已取消')) + '">' +
-          (usableCount ? (on ? '已启用' : '已配置 · 未启用') : '未配置') + '</span></div>' +
-      '<div class="card-body">' +
-        '<div class="list-row" style="padding:0 0 12px;border:0">' +
-          '<div class="grow"><div class="nm">启用邮件</div><div class="sub">派单通知维修工、维修通知业主/租客、每日汇总</div></div>' +
-          '<label class="switch"><input type="checkbox" data-act="toggle-email"' + (on ? ' checked' : '') + '><i></i></label>' +
-        '</div>' +
-        '<div class="field"><label>每日汇总收件邮箱</label><input class="input" type="email" data-field="digest_email" value="' + esc(v('digest_email')) + '" placeholder="每天一封派单汇总，可留空"></div>' +
-        '<button class="btn btn-primary btn-sm" data-act="save-email">保存</button>' +
-      '</div></div>' +
-
-      '<div class="card" style="margin-top:14px"><div class="card-head"><h3 class="card-title">邮箱服务（' + list.length + '）</h3>' +
+    return '<div class="card" style="margin-top:14px"><div class="card-head"><h3 class="card-title">邮箱服务（' + list.length + '）</h3>' +
         (owner ? '<button class="btn btn-sm btn-primary" data-act="mail-acc-new">＋ 新增</button>' : '') + '</div>' +
         '<div class="card-body" style="padding-top:0">' +
           '<p class="hint" style="margin:0 0 10px">从上往下依次使用：<b>某个邮箱当天额度用完（或报错）就自动换下一个</b>，' +
@@ -1391,12 +1389,14 @@
   }
   function hhmm(h) { return (h < 10 ? '0' + h : String(h)) + ':00'; }
 
+  /** 自动备份卡片：数据来自「我自己的设置」（state.my），别人看不到也改不了 */
   function autoBackupCardHtml() {
-    const st = state.settings || {};
-    const on = Number(st.auto_backup) === 1;
-    const hour = autoHourOf(st);
-    const email = String(st.backup_email || '').trim();
-    const full = Number(st.backup_full) === 1;
+    const my = state.my || {};
+    const on = !!my.auto_backup;
+    const hour = autoHourOf(my);
+    const email = String(my.backup_email || '').trim();
+    const full = !!my.backup_full;
+    const canFull = my.can_full !== false;
     // 没配过邮箱就一直停在表单，避免「开了开关却发不出去」
     const form = autoEdit || !email;
 
@@ -1411,7 +1411,8 @@
       '</div>';
 
     const intro =
-      '<p class="hint" style="margin:0 0 12px">每天定时把本团队的数据打包成附件，发到你指定的邮箱。' +
+      '<p class="hint" style="margin:0 0 12px">每天定时把本团队的数据打包成附件，发到<b>你自己</b>指定的邮箱。' +
+        '这是你个人的备份设置，和其他管理员的互不可见、互不影响。' +
         '硬盘坏了、误删了、换机器，都能从邮箱里把备份取回来。' +
         '发信要用 <b>「设置 → 通知 → 邮箱服务」里的 SMTP 账号</b>（EmailJS 不支持附件）。</p>';
 
@@ -1426,13 +1427,15 @@
 
     const formHtml =
       '<div class="field"><label>收件邮箱（多个用逗号隔开，最多 3 个）</label>' +
-        '<input class="input" id="auto-backup-email" value="' + esc(email) + '" placeholder="例如 123456@qq.com" autocomplete="off"></div>' +
+        '<input class="input" id="auto-backup-email" value="' + esc(email) + '" placeholder="例如 you@qq.com" autocomplete="off"></div>' +
       '<div class="form-row">' +
         '<div class="field"><label>每天几点发</label><select class="select" id="auto-backup-hour">' + hourOpts.join('') + '</select></div>' +
         '<div class="field"><label>备份内容</label>' +
-          '<label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-top:8px">' +
-            '<input type="checkbox" id="auto-backup-full"' + (full ? ' checked' : '') + '> 同时附上整库 .db</label>' +
-          '<div class="hint" style="margin-top:4px">整库含所有团队与密钥，只给统筹开</div>' +
+          (canFull
+            ? '<label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-top:8px">' +
+                '<input type="checkbox" id="auto-backup-full"' + (full ? ' checked' : '') + '> 同时附上整库 .db</label>' +
+              '<div class="hint" style="margin-top:4px">整库含所有团队与密钥，只给统筹开</div>'
+            : '<div class="hint" style="margin-top:8px">团队 JSON（含本团队全部数据）</div>') +
         '</div>' +
       '</div>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:2px">' +
@@ -1442,7 +1445,7 @@
 
     const summaryHtml =
       '<div style="display:flex;align-items:center;gap:8px;margin:2px 0 2px">' +
-        '<div class="grow" style="font-size:13px;font-weight:600">当前设置</div>' +
+        '<div class="grow" style="font-size:13px;font-weight:600">当前设置（只对我生效）</div>' +
         '<button class="btn btn-sm" data-act="edit-auto-backup">更改</button>' +
       '</div>' +
       '<div>' +
@@ -1451,9 +1454,9 @@
         '<div class="kv"><span>备份内容</span><b>团队 JSON' + (full ? ' + 整库 .db' : '') + '</b></div>' +
       '</div>';
 
-    const last = st.last_backup_at
-      ? '<div class="notice' + (/失败/.test(String(st.last_backup_note || '')) ? ' notice-warn' : '') + '" style="margin:12px 0 0">' +
-          '上次备份：' + esc(st.last_backup_at) + '　' + esc(st.last_backup_note || '') + '</div>'
+    const last = my.last_backup_at
+      ? '<div class="notice' + (/失败/.test(String(my.last_backup_note || '')) ? ' notice-warn' : '') + '" style="margin:12px 0 0">' +
+          '上次备份：' + esc(my.last_backup_at) + '　' + esc(my.last_backup_note || '') + '</div>'
       : '';
 
     // 读态才给「立即备份一次」，锁着的时候人看得清「现在的配置就是这样」
@@ -1515,7 +1518,7 @@
         '</div></div>';
     }
 
-    const autoCard = autoBackupCardHtml();
+    const autoCard = isAdmin() ? autoBackupCardHtml() : '';
 
     return '<div class="card"><div class="card-head"><h3 class="card-title">导出备份</h3></div><div class="card-body">' +
         stats +
@@ -1606,30 +1609,61 @@
       '</div></div>';
   }
 
+  /* ---------- 我的通知：开关只作用于自己 ---------- */
+  function myNotifyCard() {
+    const my = state.my || {};
+    const pushOn = my.notify_enabled !== false;
+    const mailOn = my.email_enabled !== false;
+    return '<div class="card"><div class="card-head"><h3 class="card-title">我的通知</h3>' +
+        '<span class="hint" style="font-size:12px;margin:0">只影响你自己</span></div><div class="card-body">' +
+      '<div class="list-row" style="padding:0 0 12px;border:0">' +
+        '<div class="grow"><div class="nm">微信 / 站内推送</div><div class="sub">派单、出发提醒，推给你自己</div></div>' +
+        '<label class="switch"><input type="checkbox" data-act="toggle-my-notify"' + (pushOn ? ' checked' : '') + '><i></i></label>' +
+      '</div>' +
+      '<div class="list-row" style="padding:0 0 12px;border:0">' +
+        '<div class="grow"><div class="nm">邮件通知</div><div class="sub">派单、出发提醒发到「我的通知邮箱」（要先验证）</div></div>' +
+        '<label class="switch"><input type="checkbox" data-act="toggle-my-mail"' + (mailOn ? ' checked' : '') + '><i></i></label>' +
+      '</div>' +
+      '<p class="hint" style="margin:0">发信账号仍然是团队共用的（「邮箱服务」里配），但<b>收不发、收到哪，都是你自己定</b>。</p>' +
+      '</div></div>';
+  }
+
+  /* ---------- 每日汇总：自己的时间、自己的邮箱 ---------- */
+  function myDigestCard() {
+    const my = state.my || {};
+    const on = !!my.digest_enabled;
+    const hour = Number(my.digest_hour === null || my.digest_hour === undefined ? 8 : my.digest_hour);
+    const opts = [];
+    for (let h = 0; h < 24; h++) opts.push('<option value="' + h + '"' + (h === hour ? ' selected' : '') + '>' + hhmm(h) + '</option>');
+    return '<div class="card" style="margin-top:14px"><div class="card-head"><h3 class="card-title">每日汇总</h3>' +
+        '<label class="switch"><input type="checkbox" data-act="toggle-my-digest"' + (on ? ' checked' : '') + '><i></i></label></div>' +
+      '<div class="card-body">' +
+      '<p class="hint" style="margin:0 0 12px">每天到点把当天的派单发一封给<b>你自己</b>。别人收不到你的，你也收不到别人的。</p>' +
+      '<div class="form-row">' +
+        '<div class="field"><label>每天几点发</label><select class="select" data-field="my_digest_hour">' + opts.join('') + '</select></div>' +
+        '<div class="field"><label>收件地址</label><input class="input" value="' + esc(my.email || '还没验证邮箱') + '" readonly></div>' +
+      '</div>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+        '<button class="btn btn-primary btn-sm" data-act="save-my-digest">保存</button>' +
+        '<button class="btn btn-sm" data-act="run-my-digest">现在发一封给我</button>' +
+      '</div></div></div>';
+  }
+
+  /** 保存「我自己的」通知/备份设置（服务端只会写到本人那一行） */
+  async function saveMySettings(patch, okMsg) {
+    try {
+      state.my = await window.__api('/api/my/settings', { method: 'POST', body: JSON.stringify(patch || {}) });
+      render();
+      if (okMsg) toast(okMsg);
+      return true;
+    } catch (e) {
+      toast('保存失败：' + ((e && e.message) || '请重试'), 4200);
+      return false;
+    }
+  }
+
   function notifyPane() {
     const s = state.settings || {};
-    const adminPart = isAdmin()
-      ? '<div class="card"><div class="card-head"><h3 class="card-title">全局通知</h3></div><div class="card-body">' +
-          '<div class="list-row" style="padding:0 0 12px;border:0">' +
-            '<div class="grow"><div class="nm">启用微信推送</div><div class="sub">新建预约后立即推给对应维修工</div></div>' +
-            '<label class="switch"><input type="checkbox" data-act="toggle-notify"' + (s.notify_enabled === false ? '' : ' checked') + '><i></i></label>' +
-          '</div>' +
-          '<div class="list-row" style="padding:0 0 12px;border:0">' +
-            '<div class="grow"><div class="nm">出发提醒</div><div class="sub">有人打开系统时，自动把今天/次日还没提醒过的单推出去</div></div>' +
-            '<button class="btn btn-sm" data-act="run-reminders">立即检查</button>' +
-          '</div>' +
-          '<div class="field"><label>备用 PushPlus Token（群推，可留空）</label>' +
-            '<input class="input" data-field="pushplus_token" value="' + esc(s.pushplus_token || '') + '" placeholder="维修工自己没有 token 时，用它推到群里">' +
-          '</div>' +
-          '<button class="btn btn-primary btn-sm" data-act="save-notify">保存</button>' +
-        '</div></div>' +
-        '<div class="notice-warn notice" style="margin-top:14px">' +
-          '微信推送用的是 PushPlus：维修工关注它的公众号后，消息会直接以微信消息弹出，不用装 App，点开消息能跳回系统。' +
-          '如果维修工不想关注，系统里的<b>站内通知</b>和<b>一键复制文案</b>照样可用。' +
-        '</div>' +
-        emailCard(s)
-      : '';
-
     const myToken = state.profile.push_token || '';
     const myEmail = String(state.profile.email || '');
     const pendingEmail = String(state.profile.email_pending || '');
@@ -1682,7 +1716,7 @@
         '</div>' +
       '</div></div>';
 
-    return adminPart + myCard +
+    return myNotifyCard() + myCard + myDigestCard() + (isAdmin() ? emailCard(state.settings || {}) : '') +
       '<div class="card" style="margin-top:14px"><div class="card-head"><h3 class="card-title">微信里怎么用最顺手</h3></div><div class="card-body"><p class="hint" style="margin:0">' +
         '① 在微信里打开本链接，右上角 <b>···</b> → <b>收藏</b>，下次从「我 → 收藏」一步进来；<br>' +
         '② 想更快的话，<b>···</b> → <b>浮窗</b>，聊天时会挂一个悬浮球；<br>' +
@@ -1693,14 +1727,14 @@
         '① <b>站内通知</b>：右上角铃铛，登录后在系统里就能看到；<br>' +
         '② <b>电脑弹窗</b>：页面开着时弹系统通知（点上面的按钮授权）；<br>' +
         '③ <b>微信推送</b>：填了 token 才会发，走 PushPlus 公众号，点开能跳回系统；<br>' +
-        '④ <b>邮件</b>：维修工填了邮箱就发派单和出发提醒，预约单里填了业主/租客邮箱就能一键通知业主，统筹可收每日汇总；<br>' +
+        '④ <b>邮件</b>：维修人员填了邮箱就发派单和出发提醒，预约单里填了业主/租客邮箱就能一键通知业主，统筹可收每日汇总；<br>' +
         '⑤ <b>出发提醒</b>：出发前一天/当天自动补发一次，避免漏单。' +
       '</p></div></div>';
   }
 
   function mePane() {
     const p = state.profile;
-    const emailLocked = !!(p.email_verified_at || p.email_verified) && !!p.email;
+    const emailVerified = !!(p.email_verified_at || p.email_verified) && !!p.email;
     return '<div class="card"><div class="card-head"><h3 class="card-title">我的资料</h3></div><div class="card-body">' +
       '<form data-form="save-me">' +
         '<div class="field"><label>头像</label>' +
@@ -1717,12 +1751,17 @@
           '<div class="field"><label>姓名</label><input class="input" name="name" value="' + esc(p.name) + '" required maxlength="20"></div>' +
           '<div class="field"><label>手机号</label><input class="input" name="phone" type="tel" inputmode="numeric" value="' + esc(p.phone || '') + '" maxlength="20" placeholder="11 位"></div>' +
         '</div>' +
+        // 邮箱只能走「设置 → 通知 → 我的通知邮箱」那条带验证的路径改。
+        // 这里留成只读：否则随手保存资料时把 email 一起提交，会把已验证状态清掉。
         '<div class="field"><label>邮箱</label>' +
-          (emailLocked
-            ? '<input class="input" type="email" value="' + esc(p.email || '') + '" readonly>' +
-              '<div class="hint">已验证，这个地址已锁定。要换邮箱请到「设置 → 通知 → 我的通知邮箱」点「更改邮箱」。</div>'
-            : '<input class="input" type="email" name="email" value="' + esc(p.email || '') + '" placeholder="用于收派单和出发提醒">' +
-              '<div class="hint">填完要去「设置 → 通知 → 我的通知邮箱」点「发送验证码」验证，验证通过才算生效。</div>') +
+          '<input class="input" type="email" value="' + esc(p.email || '') + '" readonly>' +
+          '<div class="hint">' +
+            (p.email
+              ? (emailVerified ? '已验证，地址已锁定。' : '未验证。')
+              : '还没填。') +
+            '要' + (p.email ? '换' : '填') + '邮箱请到「设置 → 通知 → 我的通知邮箱」点「' +
+            (p.email ? '更改邮箱' : '填写邮箱') + '」，改完要用验证码验证一次。' +
+          '</div>' +
         '</div>' +
         '<div class="field"><label>我的排期颜色</label><div style="display:flex;gap:8px;flex-wrap:wrap">' +
           PALETTE.map(c => '<label style="cursor:pointer"><input type="radio" name="color" value="' + c + '"' + ((p.color || '') === c ? ' checked' : '') + ' style="display:none">' +
@@ -2389,7 +2428,7 @@
       const token = (tp && tp.push_token) || (state.settings && state.settings.pushplus_token) || '';
       if (token) pushWeChat(token, '新维修预约 · ' + (a.tech_name || '待分配'), text, appLink());
     }
-    // 邮件：派单给维修工（他有邮箱才发，失败不阻断）。
+    // 邮件：派单给维修人员（他有邮箱才发，失败不阻断）。
     // 业主/租客的通知不自动发，由详情里的「通知业主/租客」手动触发。
     await mailAssignment(a).catch(() => false);
   }
@@ -2527,7 +2566,7 @@
     }
   }
 
-  /* 派单邮件：发给被指派的维修工。mode='remind' 时改为出发提醒文案 */
+  /* 派单邮件：发给被指派的维修人员。mode='remind' 时改为出发提醒文案 */
   async function mailAssignment(a, mode) {
     if (!mailOn()) return false;
     const tp = a.tech_id ? profileById(a.tech_id) : null;
@@ -2817,6 +2856,8 @@
       case 'sel-delete': batchDeleteAppts(); break;
       case 'sel-status': batchStatusAppts(); break;
       case 'settings-tab':
+        // 换页签就把邮箱编辑态收回去：已验证的地址默认必须是锁着的
+        state.emailEdit = false;
         state.settingsTab = el.getAttribute('data-tab');
         render();
         if (state.settingsTab === 'me') loadDevices();
@@ -2879,6 +2920,12 @@
       case 'add-person': openPersonModal(null); break;
       case 'edit-person': openPersonModal(profileById(id)); break;
       case 'del-person': delPerson(id); break;
+      case 'save-my-digest': {
+        const se = $('[data-field="my_digest_hour"]');
+        if (se) saveMySettings({ digest_hour: Number(se.value) }, '已保存：每天 ' + hhmm(Number(se.value)) + ' 发给你');
+        break;
+      }
+      case 'run-my-digest': runMyDigest(el); break;
       case 'save-notify': saveNotify(); break;
       case 'save-my-push': saveMyPush(); break;
       case 'test-push': testPush(); break;
@@ -2946,6 +2993,9 @@
       return;
     }
     if (t.getAttribute('data-act') === 'team-allow-direct') { setAllowDirect(t.checked); return; }
+    if (t.getAttribute('data-act') === 'toggle-my-notify') { saveMySettings({ notify_enabled: !!t.checked }, t.checked ? '已开启：推送只发给你' : '已关闭：不再给你推送'); return; }
+    if (t.getAttribute('data-act') === 'toggle-my-mail') { saveMySettings({ email_enabled: !!t.checked }, t.checked ? '已开启邮件通知' : '已关闭邮件通知'); return; }
+    if (t.getAttribute('data-act') === 'toggle-my-digest') { saveMySettings({ digest_enabled: !!t.checked }, t.checked ? '已开启：每天按时给你发一封汇总' : '已关闭每日汇总'); return; }
     if (t.getAttribute('data-act') === 'toggle-notify') { saveNotify(t.checked); return; }
     if (t.getAttribute('data-act') === 'toggle-email') { saveEmail(t.checked); return; }
     if (t.getAttribute('data-act') === 'mail-acc-toggle') { toggleMailAccount(t.getAttribute('data-id'), t.checked); return; }
@@ -3494,34 +3544,33 @@
     if (!f) { autoEdit = true; refreshAutoBackupCard(); return; }
     if (!f.email) { toast('请先填一个收件邮箱'); return; }
 
-    const st = state.settings || {};
+    const my = state.my || {};
     // 第一次填邮箱（之前是空的）就顺手打开，省得用户再点一次开关
-    const firstTime = !String(st.backup_email || '').trim();
-    const enabled = firstTime ? true : Number(st.auto_backup) === 1;
+    const firstTime = !String(my.backup_email || '').trim();
+    const enabled = firstTime ? true : !!my.auto_backup;
 
     const btn = $('[data-act="save-auto-backup"]');
     if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
     try {
-      const r = await window.__api('/api/backup/auto', {
+      state.my = await window.__api('/api/my/settings', {
         method: 'POST',
-        body: JSON.stringify({ enabled: enabled, email: f.email, hour: f.hour, full: f.full })
+        body: JSON.stringify({ auto_backup: enabled, backup_email: f.email, backup_hour: f.hour, backup_full: f.full })
       });
-      await loadAll();
       autoEdit = false;
       autoFlash = enabled
-        ? '已保存并生效：每天 ' + hhmm(Number(r.hour)) + ' 自动备份到 ' + String(r.email || f.email).split(',').join('、')
+        ? '已保存并生效：每天 ' + hhmm(Number(state.my.backup_hour)) + ' 自动备份到 ' + String(state.my.backup_email || f.email).split(',').join('、')
         : '已保存。自动备份现在是关闭的，打开右上角开关就会按时发。';
       refreshAutoBackupCard();
       toast(enabled ? '已保存并开启' : '已保存', 3200);
     } catch (e) {
       if (btn) { btn.disabled = false; btn.textContent = '保存'; }
-      toast('保存失败：' + e.message, 4600);
+      toast('保存失败：' + ((e && e.message) || '请重试'), 4600);
     }
   }
 
   async function toggleAutoBackup(input) {
-    const st = state.settings || {};
-    const email = String(st.backup_email || '').trim();
+    const my = state.my || {};
+    const email = String(my.backup_email || '').trim();
     const want = !!(input && input.checked);
 
     // 还没配邮箱：别让开关空转，直接把人带到表单里
@@ -3535,25 +3584,23 @@
 
     if (input) input.disabled = true;
     try {
-      await window.__api('/api/backup/auto', {
-        method: 'POST',
-        body: JSON.stringify({ enabled: want, email: email, hour: autoHourOf(st), full: Number(st.backup_full) === 1 })
+      state.my = await window.__api('/api/my/settings', {
+        method: 'POST', body: JSON.stringify({ auto_backup: want })
       });
-      await loadAll();
       autoFlash = want
-        ? '已开启：每天 ' + hhmm(autoHourOf(state.settings || {})) + ' 自动备份到 ' + email.split(',').join('、')
+        ? '已开启：每天 ' + hhmm(autoHourOf(state.my || {})) + ' 自动备份到 ' + email.split(',').join('、')
         : '已关闭自动备份。邮箱和时间都留着，随时可以再打开。';
       refreshAutoBackupCard();
       toast(want ? '自动备份已开启' : '自动备份已关闭');
     } catch (e) {
       if (input) { input.checked = !want; input.disabled = false; }
-      toast('切换失败：' + e.message, 4600);
+      toast('切换失败：' + ((e && e.message) || '请重试'), 4600);
     }
   }
 
   async function runAutoBackup() {
-    const st = state.settings || {};
-    const email = String(st.backup_email || '').trim();
+    const my = state.my || {};
+    const email = String(my.backup_email || '').trim();
     if (!email) {
       autoEdit = true; autoFlash = '';
       refreshAutoBackupCard();
@@ -3564,7 +3611,7 @@
     if (btn) { btn.disabled = true; btn.textContent = '发送中…'; }
     toast('正在打包并发送，稍等…', 3000);
     try {
-      const r = await window.__api('/api/backup/auto/run', { method: 'POST', body: '{}' });
+      const r = await window.__api('/api/my/backup/run', { method: 'POST', body: '{}' });
       await loadAll();
       autoFlash = '已发送：' + (r.note || '备份邮件已发出');
       refreshAutoBackupCard();
@@ -3962,7 +4009,8 @@
           '<div class="field"><label>姓名</label><input class="input" name="name" value="' + esc(p ? p.name : '') + '" required maxlength="20"></div>' +
           '<div class="field"><label>手机号</label><input class="input" name="phone" type="tel" value="' + esc(p ? p.phone || '' : '') + '" maxlength="20"></div>' +
         '</div>' +
-        '<div class="field"><label>邮箱（选填）</label><input class="input" type="email" name="email" value="' + esc(p ? p.email || '' : '') + '" placeholder="派单和出发提醒会发到这里"></div>' +
+        '<div class="field"><label>邮箱（选填）</label><input class="input" type="email" name="email" value="' + esc(p ? p.email || '' : '') + '" placeholder="' + (p ? '留空则不修改' : '派单和出发提醒会发到这里') + '">' +
+          (p && p.email ? '<div class="hint">改这里的地址会清掉验证状态，对方需要在「设置 → 通知 → 我的通知邮箱」重新验证。</div>' : '') + '</div>' +
         '<div class="field"><label>登录密码' + (p ? '（留空则不修改）' : '（至少 ' + PW_MIN + ' 位）') + '</label><input class="input" name="pin" type="text"' + PW_ATTRS + ' value="" placeholder="' + (p ? '重设密码时填这里' : '员工用姓名 + 密码登录') + '">' +
           '<div class="hint">' + PW_TIP + (p ? '；留空保持原密码不变' : '；留空则用默认密码 123456') + '</div></div>' +
         '<div class="field"><label>岗位身份</label><select class="select" name="role">' +
@@ -3998,11 +4046,12 @@
     const payload = {
       name: name,
       phone: phoneRaw ? normPhone(phoneRaw) : null,
-      email: email || null,
       role: f.elements.role.value,
       color: f.elements.color.value,
       active: f.elements.active.checked
     };
+    // 邮箱留空 = 保持原样：编辑别人时清空会把人家已验证的地址抹掉（验证状态也会一起没）
+    if (email) payload.email = email;
     // 只有新建时才能定用户名（编辑时服务端也不允许改）
     if (!id && f.elements.username) {
       const u = String(f.elements.username.value || '').trim();
@@ -4083,22 +4132,16 @@
 
   async function saveMyPush() {
     const el = $('[data-field="my_push_token"]');
-    const em = $('[data-field="my_email"]');
-    if (!el && !em) return;
-    const token = el ? (el.value.trim() || null) : (state.profile.push_token || null);
-    const typed = em ? em.value.trim() : '';
-    if (typed && !isEmail(typed)) { toast('邮箱格式不对：' + typed); return; }
-    // 邮箱只在真的改了的时候才提交（改了要重新验证，别让「保存」把已验证状态清掉）
-    const patch = { push_token: token };
-    const emailChanged = typed && typed.toLowerCase() !== String(state.profile.email || '').toLowerCase();
-    if (emailChanged) patch.email = typed;
-    const { data, error } = await db.from('profiles').update(patch).eq('id', state.profile.id).select();
+    if (!el) return;
+    const token = el.value.trim() || null;
+    // 只存 token。邮箱一律走「发送验证码 → 验证」那条路，
+    // 这里顺手提交会把已验证状态清掉（这正是之前「过段时间变未验证」的原因）。
+    const { data, error } = await db.from('profiles').update({ push_token: token }).eq('id', state.profile.id).select();
     if (error) { toast('保存失败：' + (error.message || '')); return; }
     if (!data || !data.length) { toast('保存失败'); return; }
     state.profile = data[0];
-    await loadAll(); render();
-    if (emailChanged) { toast('邮箱已保存，点「发送验证码」验证一下才算生效'); return; }
-    toast(token ? '已保存，之后微信也会推给你' : (state.profile.email ? '已保存' : '已清空，不会再主动通知你'));
+    renderUserChip();
+    toast(token ? '已保存，之后微信也会推给你' : '已清空，不会再主动通知你');
   }
 
   /* ---------- 邮箱验证：先发验证码，再填回来验证 ---------- */
@@ -4342,15 +4385,28 @@
     await loadAll(); render();
   }
 
+  /** 现在给我自己发一封今日汇总（不等定时） */
+  async function runMyDigest(btn) {
+    if (btn) { btn.disabled = true; btn.textContent = '发送中…'; }
+    try {
+      await window.__api('/api/my/digest/run', { method: 'POST', body: '{}' });
+      toast('已发到你的邮箱：' + String((state.my && state.my.email) || ''), 5200);
+    } catch (e) {
+      toast('没发出去：' + ((e && e.message) || '请重试'), 5600);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '现在发一封给我'; }
+    }
+  }
+
   async function sendDigestNow(btn) {
     if (btn) { btn.disabled = true; btn.textContent = '发送中…'; }
     // 自托管版让服务端发（和定时任务同一套逻辑、同一批发信账号）
     const run = window.__LOCAL__
-      ? window.__api('/api/mail/digest', { method: 'POST', body: '{}' })
+      ? window.__api('/api/my/digest/run', { method: 'POST', body: '{}' })
       : mailDigest(todayStr(), true);
     const r = await Promise.resolve(run).catch(e => ({ ok: false, error: String((e && e.message) || e) }));
     if (btn) { btn.disabled = false; btn.textContent = '发今日汇总'; }
-    if (r && r.ok) toast('今日汇总已发送');
+    if (r && r.ok) toast('今日汇总已发到你的邮箱');
     else if (r && r.error === 'empty') toast('今天没有未取消的预约，不用发');
     else if (r && r.error === 'already') toast('今天已经发过了');
     else toast('没发出去：' + ((r && r.error) || '未知原因'), 4600);
@@ -4424,19 +4480,13 @@
   }
 
   async function saveMe(f) {
-    // 已验证的邮箱在资料页是只读展示、不参与提交，否则「保存」会把锁定的地址清空
-    const emailEl = f.elements.email;
-    const hasEmailField = !!emailEl;
-    const email = hasEmailField ? String(emailEl.value || '').trim() : String(state.profile.email || '');
-    if (hasEmailField && email && !isEmail(email)) { toast('邮箱格式不对：' + email); return; }
-    const oldEmail = String(state.profile.email || '');
-    const emailChanged = hasEmailField && email !== oldEmail;
+    // 邮箱不参与这里的提交：它只能走「通知 → 我的通知邮箱」那条带验证码的路径，
+    // 否则保存资料时顺手把 email 一起发过来，服务端会判定「地址变了」并清掉已验证状态。
     const payload = {
       name: (f.elements.name.value || '').trim(),
       phone: (f.elements.phone.value || '').trim() || null,
       color: f.elements.color.value
     };
-    if (hasEmailField) payload.email = email || null;
     if (!payload.name) { toast('请填写姓名'); return; }
     if (payload.phone) {
       const ph = phoneError(payload.phone);
@@ -4448,9 +4498,7 @@
     if (!data || !data.length) { toast('保存失败'); return; }
     state.profile = data[0];
     renderUserChip(); await loadAll(); render();
-    toast(emailChanged && email
-      ? '邮箱已改：去「设置 → 通知 → 我的通知邮箱」点「发送验证码」验证一下才算数'
-      : '已保存', emailChanged && email ? 5200 : 2400);
+    toast('已保存', 2400);
   }
 
   /* ---------- 通知 ---------- */

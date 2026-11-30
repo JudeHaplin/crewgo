@@ -11,7 +11,8 @@ const ROOT = path.resolve(__dirname, '../..');
 // 写死某一天的话，第二天跑测试就会失败（不是功能坏了，是日期过期了）。
 const OFF_DAY = (() => {
   const d = new Date();
-  d.setDate(d.getDate() + 1);
+  // 用「今天」而不是「明天」：看板默认只渲染当月，月末跑测试时明天会落到下个月
+  d.setDate(d.getDate());
   const mm = String(d.getMonth() + 1).padStart(2, '0');
   const dd = String(d.getDate()).padStart(2, '0');
   return {
@@ -280,6 +281,19 @@ function click(listeners, act, attrs) {
     }
     if (path === '/api/team/requests') return { data: [{ id: 3, profile_id: 'p_9', name: '新同事', phone: '13800000010', message: '我是水电' }] };
     if (path === '/api/settings/wechat') return { wx_mp_appid: 'wxaa', wx_qr_appid: 'wxbb', wx_mp_secret_set: true, wx_qr_secret_set: false, enabled: { mp: true, qr: true }, callback: 'http://x/api/auth/wechat/callback' };
+    // 我自己的通知/备份设置：卡片读的是它，POST 就当保存成功并回显
+    if (path === '/api/my/settings') {
+      const base = {
+        notify_enabled: true, email_enabled: false, digest_enabled: false, digest_hour: 8,
+        pushplus_token: '', auto_backup: true, backup_hour: 18, backup_email: 'ops@example.com',
+        backup_full: false, last_backup_at: '2026-11-24 18:00', last_backup_note: '已发送（JSON 128KB）',
+        last_digest_date: '', email: meRow.email || '', email_verified: false,
+        can_backup: meRow.team_role !== 'member', can_full: meRow.team_role === 'owner',
+        mail_ready: true, smtp_ready: true, max_mb: 15
+      };
+      if (body) Object.assign(base, body);
+      return base;
+    }
     if (path === '/api/backup/auto') {
       return { ok: true, enabled: !!(body && body.enabled), email: (body && body.email) || '', hour: (body && body.hour) || 3, full: !!(body && body.full) };
     }
@@ -307,6 +321,12 @@ function click(listeners, act, attrs) {
   ok(page0.indexOf('休 张工') >= 0, '日历格子里直接写出「谁」在休息，不只是数量');
   ok(page0.indexOf('近期休息') >= 0 && page0.indexOf(OFF_DAY.label) >= 0, '看板有「近期休息」列表，全员可见');
   ok(page0.indexOf('休息（不排单）') >= 0, '日历图例里说明了休息标记');
+  // 看板宽屏左右分栏：左月历、右当日详情（窄屏由 CSS 自动落回上下）
+  ok(page0.indexOf('board-split') >= 0 && page0.indexOf('board-left') >= 0 && page0.indexOf('board-right') >= 0,
+    '看板是「左月历 + 右详情」两栏结构');
+  ok((page0.match(/<div\b/g) || []).length === (page0.match(/<\/div>/g) || []).length,
+    '看板的 div 标签配平（分栏没有漏闭合）',
+    (page0.match(/<div\b/g) || []).length + '/' + (page0.match(/<\/div>/g) || []).length);
   ok(full.nodes['#login-view'].innerHTML === '', '登录页已隐藏');
 
   click(full.listeners, 'nav', { nav: 'settings' });

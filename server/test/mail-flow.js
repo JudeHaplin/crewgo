@@ -112,7 +112,7 @@ function codeFromRaw(raw) {
     table: 'profiles', action: 'insert',
     values: [{ id: 'p_zhang', name: '张工', phone: '13800000009', role: 'tech', pin: '123456', active: true }]
   });
-  ok(ins.status === 200 && ins.json.data.length === 1, '统筹添加维修工张工', ins.json);
+  ok(ins.status === 200 && ins.json.data.length === 1, '统筹添加维修人员张工', ins.json);
   const login = await api('/api/auth/login', { name: '张工', pin: '123456' });
   ok(login.status === 200 && login.json.token, '张工能登录');
   const tech = login.json.token;

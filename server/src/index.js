@@ -34,6 +34,7 @@ const ABOUT_INTRO = '速派 · crewgo 是一套给物业维修班组用的预约
   '预约附件、导入导出，每天还能自动把数据备份到邮箱。整套系统跑在一个 Docker 容器里，数据只存在一个目录，不依赖外部服务。';
 
 const ABOUT_CHANGELOG = [
+  '1.2.21  通知与备份改成每人一份、互不可见；邮箱验证后真正锁死；看板电脑端左右分栏；全站统一称「维修人员」',
   '1.2.20  账号弹窗新增「关于」；退出登录自动关闭对话框；「我的资料」可以换头像',
   '1.2.19  用户名作为登录凭证，姓名只用于显示；注册要邮箱验证',
   '1.2.18  账号加 8 位用户 ID；同名注册不再继承数据；管理员可迁移数据；邮箱找回密码',
@@ -286,6 +287,84 @@ function sessionOf(row, req, keepSid) {
 }
 
 /* ---------- 路由 ---------- */
+
+/* ---------------- 我自己的通知 / 备份设置（每人一份，只能读写自己那一行） ---------------- */
+function mySettingsPayload(actor) {
+  // 顺手把老 settings 里那套 SMTP 搬成「邮箱服务」账号（幂等），否则 smtp_ready 判断不到
+  if (actor.teamId) store.ensureTeamSettings(actor.teamId);
+  const row = store.raw().prepare('SELECT * FROM profiles WHERE id = ?').get(actor.id) || {};
+  const us = store.userSettings(actor.id);
+  const accounts = actor.teamId ? mailer.accountsOf(actor.teamId) : [];
+  const hourOf = (v, dft) => {
+    const h = Number(v);
+    return Number.isFinite(h) ? Math.max(0, Math.min(23, Math.round(h))) : dft;
+  };
+  return {
+    profile_id: us.profile_id,
+    notify_enabled: Number(us.notify_enabled) === 1,
+    email_enabled: Number(us.email_enabled) === 1,
+    digest_enabled: Number(us.digest_enabled) === 1,
+    digest_hour: hourOf(us.digest_hour, 8),
+    pushplus_token: us.pushplus_token || '',
+    auto_backup: Number(us.auto_backup) === 1,
+    backup_hour: hourOf(us.backup_hour, 3),
+    backup_email: us.backup_email || '',
+    backup_full: Number(us.backup_full) === 1,
+    last_backup_at: us.last_backup_at || '',
+    last_backup_note: us.last_backup_note || '',
+    last_digest_date: us.last_digest_date || '',
+    email: row.email || '',
+    email_verified: !!row.email_verified_at,
+    can_backup: store.isTeamAdmin(actor),
+    can_full: store.isOwner(actor),
+    mail_ready: actor.teamId ? mailer.configured(actor.teamId) : false,
+    smtp_ready: accounts.some(a => a.kind === 'smtp' && a.enabled === 1 && mailer.ready(a)),
+    max_mb: Math.round(autobackup.MAX_ATTACH / 1048576)
+  };
+}
+
+/** 把前端传来的补丁校验成可写字段；返回 { patch } 或 { error, status } */
+function parseMySettings(actor, body) {
+  const patch = {};
+  for (const k of ['notify_enabled', 'email_enabled', 'digest_enabled']) {
+    if (k in body) patch[k] = body[k] ? 1 : 0;
+  }
+  for (const k of ['digest_hour', 'backup_hour']) {
+    if (k in body) {
+      let h = Number(body[k]);
+      if (!Number.isFinite(h)) h = k === 'digest_hour' ? 8 : 3;
+      patch[k] = Math.max(0, Math.min(23, Math.round(h)));
+    }
+  }
+  if ('pushplus_token' in body) {
+    const t = String(body.pushplus_token || '').trim();
+    if (t.length > 64) return { error: 'PushPlus token 太长（最多 64 个字符）', status: 400 };
+    patch.pushplus_token = t || null;
+  }
+  // 备份这块只对管理员开放：内容是整个团队的数据
+  const backupKeys = ['auto_backup', 'backup_email', 'backup_full'].filter(k => k in body);
+  if (backupKeys.length) {
+    if (!store.isTeamAdmin(actor)) return { error: '自动备份只有团队管理员能设置', status: 403 };
+    if ('auto_backup' in body) patch.auto_backup = body.auto_backup ? 1 : 0;
+    if ('backup_full' in body) {
+      if (body.backup_full && !store.isOwner(actor)) return { error: '整库备份只有统筹管理员能开', status: 403 };
+      patch.backup_full = body.backup_full ? 1 : 0;
+    }
+    if ('backup_email' in body) {
+      const raw = String(body.backup_email || '').trim();
+      const list = autobackup.emailsOf(raw);
+      if (raw && !list.length) return { error: '收件邮箱格式不对，多个用逗号隔开', status: 400 };
+      patch.backup_email = list.join(',');
+    }
+  }
+  if (!Object.keys(patch).length) return { error: '没有要修改的内容', status: 400 };
+  const next = Object.assign({}, store.userSettings(actor.id), patch);
+  if (Number(next.auto_backup) === 1 && !autobackup.emailsOf(next.backup_email).length) {
+    return { error: '请先填一个收件邮箱，否则定时备份发不出去', status: 400 };
+  }
+  return { patch };
+}
+
 async function handleApi(req, res, pathname, url) {
   const ip = req.socket.remoteAddress || 'unknown';
   const gs = () => globalSettings();
@@ -1032,54 +1111,101 @@ async function handleApi(req, res, pathname, url) {
   }
 
   /* ---------------- 自动备份到邮箱 ---------------- */
+  /* 我的通知 / 备份设置：一人一行，只能读写自己的 */
+  if (pathname === '/api/my/settings' && req.method === 'GET') {
+    const actor = actorFrom(req);
+    if (!actor) return fail(res, 401, '未登录');
+    return send(res, 200, mySettingsPayload(actor));
+  }
+
+  if (pathname === '/api/my/settings' && req.method === 'POST') {
+    const actor = actorFrom(req);
+    if (!actor) return fail(res, 401, '未登录');
+    const body = await readBody(req);
+    const r = parseMySettings(actor, body);
+    if (r.error) return fail(res, r.status || 400, r.error);
+    store.saveUserSettings(actor.id, r.patch);
+    log('个人通知/备份设置已更新（' + actor.name + '）：' + Object.keys(r.patch).join(', '));
+    return send(res, 200, mySettingsPayload(actor));
+  }
+
+  /* 立即用「我自己的」配置发一封备份（只有管理员，内容是整个团队的数据） */
+  if (pathname === '/api/my/backup/run' && req.method === 'POST') {
+    const actor = actorFrom(req);
+    if (!actor) return fail(res, 401, '未登录');
+    if (!store.isTeamAdmin(actor)) return fail(res, 403, '自动备份发的是整个团队的数据，只有团队管理员能操作');
+    const last = backupRunAt.get(actor.id) || 0;
+    if (Date.now() - last < 5 * 1000) return fail(res, 429, '刚发过一次，等 5 秒再试');
+    backupRunAt.set(actor.id, Date.now());
+    try {
+      const r = await autobackup.runFor(actor.id, { manual: true });
+      log('手动备份发送（' + actor.name + '）：' + r.note);
+      if (!r.ok) return fail(res, 502, r.note);
+      return send(res, 200, r);
+    } catch (e) {
+      return fail(res, e.status || 500, e.message || '备份失败');
+    }
+  }
+
+  /* 现在就给我自己发一封今日汇总（忽略时间和「今天已发过」） */
+  if (pathname === '/api/my/digest/run' && req.method === 'POST') {
+    const actor = actorFrom(req);
+    if (!actor) return fail(res, 401, '未登录');
+    if (!actor.teamId) return fail(res, 403, '请先加入团队');
+    const ok = await jobs.runDigest(actor.teamId, actor.id, { force: true });
+    if (!ok) return fail(res, 400, '没发出去：检查「我的通知邮箱」是否已验证、团队有没有配发信邮箱');
+    return send(res, 200, { ok: true });
+  }
+
+  /* 兼容老前端：/api/backup/auto 现在就是「我自己的备份设置」 */
   if (pathname === '/api/backup/auto' && req.method === 'GET') {
     const actor = actorFrom(req);
     if (!actor) return fail(res, 401, '未登录');
-    if (!store.isOwner(actor)) return fail(res, 403, '自动备份发的是整个团队的数据，只有统筹管理员能看');
-    store.ensureTeamSettings(actor.teamId);
-    const s = store.raw().prepare('SELECT * FROM settings WHERE team_id = ? ORDER BY id LIMIT 1').get(actor.teamId) || {};
-    const accounts = mailer.accountsOf(actor.teamId);
+    if (!store.isTeamAdmin(actor)) return fail(res, 403, '自动备份发的是整个团队的数据，只有团队管理员能看');
+    const m = mySettingsPayload(actor);
     return send(res, 200, {
-      enabled: Number(s.auto_backup) === 1,
-      email: s.backup_email || '',
-      hour: Number(s.backup_hour === null || s.backup_hour === undefined ? 3 : s.backup_hour),
-      full: Number(s.backup_full) === 1,
-      last_at: s.last_backup_at || '',
-      last_note: s.last_backup_note || '',
-      mail_ready: mailer.configured(actor.teamId),
-      smtp_ready: accounts.some(a => a.kind === 'smtp' && a.enabled === 1 && mailer.ready(a)),
-      max_mb: Math.round(autobackup.MAX_ATTACH / 1048576)
+      enabled: m.auto_backup,
+      email: m.backup_email,
+      hour: m.backup_hour,
+      full: m.backup_full,
+      last_at: m.last_backup_at,
+      last_note: m.last_backup_note,
+      mail_ready: m.mail_ready,
+      smtp_ready: m.smtp_ready,
+      max_mb: m.max_mb
     });
   }
 
   if (pathname === '/api/backup/auto' && req.method === 'POST') {
     const actor = actorFrom(req);
     if (!actor) return fail(res, 401, '未登录');
-    if (!store.isOwner(actor)) return fail(res, 403, '自动备份发的是整个团队的数据，只有统筹管理员能设置');
+    if (!store.isTeamAdmin(actor)) return fail(res, 403, '自动备份发的是整个团队的数据，只有团队管理员能设置');
     const body = await readBody(req);
-    const enabled = !!body.enabled;
-    const emails = autobackup.emailsOf(body.email);
-    if (String(body.email || '').trim() && !emails.length) return fail(res, 400, '收件邮箱格式不对，多个用逗号隔开');
-    if (enabled && !emails.length) return fail(res, 400, '请先填一个收件邮箱，否则定时备份发不出去');
-    let hour = Number(body.hour);
-    if (!Number.isFinite(hour)) hour = 3;
-    hour = Math.max(0, Math.min(23, Math.round(hour)));
-    store.ensureTeamSettings(actor.teamId);
-    store.raw().prepare('UPDATE settings SET auto_backup = ?, backup_email = ?, backup_hour = ?, backup_full = ? WHERE team_id = ?')
-      .run(enabled ? 1 : 0, emails.join(','), hour, body.full ? 1 : 0, actor.teamId);
-    log('自动备份设置已更新（' + actor.name + '）：' + (enabled ? '每天 ' + hour + ':00 发到 ' + emails.join('、') : '已关闭'));
-    return send(res, 200, { ok: true, enabled: enabled, email: emails.join(','), hour: hour, full: !!body.full });
+    const r = parseMySettings(actor, {
+      auto_backup: !!body.enabled,
+      backup_email: body.email === undefined ? store.userSettings(actor.id).backup_email : body.email,
+      backup_hour: body.hour,
+      backup_full: !!body.full
+    });
+    if (r.error) return fail(res, r.status || 400, r.error);
+    const next = store.saveUserSettings(actor.id, r.patch);
+    log('自动备份设置已更新（' + actor.name + '）：' +
+      (Number(next.auto_backup) === 1 ? '每天 ' + next.backup_hour + ':00 发到 ' + next.backup_email : '已关闭'));
+    return send(res, 200, {
+      ok: true, enabled: Number(next.auto_backup) === 1, email: next.backup_email,
+      hour: Number(next.backup_hour), full: Number(next.backup_full) === 1
+    });
   }
 
   if (pathname === '/api/backup/auto/run' && req.method === 'POST') {
     const actor = actorFrom(req);
     if (!actor) return fail(res, 401, '未登录');
-    if (!store.isOwner(actor)) return fail(res, 403, '自动备份发的是整个团队的数据，只有统筹管理员能操作');
-    const last = backupRunAt.get(actor.teamId) || 0;
+    if (!store.isTeamAdmin(actor)) return fail(res, 403, '自动备份发的是整个团队的数据，只有团队管理员能操作');
+    const last = backupRunAt.get(actor.id) || 0;
     if (Date.now() - last < 5 * 1000) return fail(res, 429, '刚发过一次，等 5 秒再试');
-    backupRunAt.set(actor.teamId, Date.now());
+    backupRunAt.set(actor.id, Date.now());
     try {
-      const r = await autobackup.runTeam(actor.teamId, { manual: true });
+      const r = await autobackup.runFor(actor.id, { manual: true });
       log('手动备份发送（' + actor.name + '）：' + r.note);
       if (!r.ok) return fail(res, 502, r.note);
       return send(res, 200, r);

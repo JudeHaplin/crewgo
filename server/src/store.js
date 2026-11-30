@@ -194,6 +194,31 @@ CREATE TABLE IF NOT EXISTS attachments (
   created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 
+/* 每个账号自己的通知 / 备份设置：一人一行，只能读写自己那一行。
+   不复用 settings（那是团队级、能被 /api/db 读到），从根上保证「看不到别人的」。 */
+CREATE TABLE IF NOT EXISTS user_settings (
+  profile_id TEXT PRIMARY KEY,
+  team_id INTEGER,
+  /* 通知：收不收站内/微信推送、收不收邮件 */
+  notify_enabled INTEGER NOT NULL DEFAULT 1,
+  email_enabled INTEGER NOT NULL DEFAULT 1,
+  /* 每日汇总：发不发、几点发（发到本人已验证的邮箱） */
+  digest_enabled INTEGER NOT NULL DEFAULT 0,
+  digest_hour INTEGER NOT NULL DEFAULT 8,
+  /* 本人的备用群推 token（团队级那个作为兼容兜底） */
+  pushplus_token TEXT,
+  /* 自动备份：只有管理员能开，收件人就是自己 */
+  auto_backup INTEGER NOT NULL DEFAULT 0,
+  backup_hour INTEGER NOT NULL DEFAULT 3,
+  backup_email TEXT,
+  backup_full INTEGER NOT NULL DEFAULT 0,
+  last_backup_date TEXT,
+  last_backup_at TEXT,
+  last_backup_note TEXT,
+  last_digest_date TEXT,
+  updated_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS notifications (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   team_id INTEGER,
@@ -282,6 +307,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS time_off_key ON time_off (team_id, profile_id,
 CREATE INDEX IF NOT EXISTS time_off_date_idx ON time_off (team_id, off_date);
 CREATE INDEX IF NOT EXISTS mail_acc_team_idx ON mail_accounts (team_id, priority);
 CREATE INDEX IF NOT EXISTS sessions_profile_idx ON sessions (profile_id, revoked_at);
+CREATE INDEX IF NOT EXISTS user_settings_team_idx ON user_settings (team_id);
 CREATE INDEX IF NOT EXISTS attach_appt_idx ON attachments (appointment_id);
 CREATE INDEX IF NOT EXISTS attach_team_idx ON attachments (team_id);
 `;
@@ -496,7 +522,9 @@ const SETTINGS_MIGRATIONS = [
   ['last_backup_note', 'TEXT'],
   // 关于页：简介所有人可见，更新日志只给管理员（走 /api/about 读，不进 /api/db 的回传）
   ['about_intro', 'TEXT'],
-  ['about_changelog', 'TEXT']
+  ['about_changelog', 'TEXT'],
+  // 通知/备份改成「每个账号自己一份」了：这个标记保证老团队设置只播种一次
+  ['per_user_migrated', 'INTEGER NOT NULL DEFAULT 0']
 ];
 
 const PROFILE_MIGRATIONS = [
@@ -598,6 +626,108 @@ function migrate() {
   // 老账号补 8 位 ID 与用户名（必须在建唯一索引之前完成，见 open() 的顺序）
   try { backfillMemberCodes(); } catch (e) { /* 补号失败不阻断启动，下次启动再补 */ }
   try { backfillUsernames(); } catch (e) { /* 同上 */ }
+  // 通知/备份从「团队级」拆成「每人一份」：把老团队的配置搬给对应的人（只搬一次）
+  try { seedUserSettings(); } catch (e) { /* 播种失败不阻断启动 */ }
+}
+
+/* ---------- 每个账号自己的通知 / 备份设置 ---------- */
+const USER_SETTING_DEFAULTS = {
+  notify_enabled: 1,
+  email_enabled: 1,
+  digest_enabled: 0,
+  digest_hour: 8,
+  pushplus_token: null,
+  auto_backup: 0,
+  backup_hour: 3,
+  backup_email: '',
+  backup_full: 0,
+  last_backup_date: null,
+  last_backup_at: null,
+  last_backup_note: null,
+  last_digest_date: null
+};
+
+/** 取本人设置（没有就建一行默认的）。只接受自己的 profileId，调用方不许传别人的 */
+function userSettings(profileId) {
+  const id = String(profileId || '');
+  if (!id) return Object.assign({ profile_id: '', team_id: null }, USER_SETTING_DEFAULTS);
+  const db = handle();
+  let row = db.prepare('SELECT * FROM user_settings WHERE profile_id = ?').get(id);
+  if (!row) {
+    const p = db.prepare('SELECT team_id FROM profiles WHERE id = ?').get(id) || {};
+    db.prepare('INSERT OR IGNORE INTO user_settings (profile_id, team_id, updated_at) VALUES (?,?,?)')
+      .run(id, p.team_id ? Number(p.team_id) : null, localStamp());
+    row = db.prepare('SELECT * FROM user_settings WHERE profile_id = ?').get(id) || {};
+  }
+  return Object.assign({ profile_id: id, team_id: row.team_id ? Number(row.team_id) : null }, USER_SETTING_DEFAULTS, row);
+}
+
+const USER_SETTING_COLS = Object.keys(USER_SETTING_DEFAULTS);
+
+/** 只写本人那一行；不认识的列直接丢掉，省得前端塞奇怪的东西进来 */
+function saveUserSettings(profileId, patch) {
+  const id = String(profileId || '');
+  if (!id) return userSettings(id);
+  userSettings(id); // 先确保有这一行
+  const keys = Object.keys(patch || {}).filter(k => USER_SETTING_COLS.indexOf(k) >= 0);
+  if (keys.length) {
+    keys.push('updated_at');
+    handle().prepare('UPDATE user_settings SET ' + keys.map(k => k + ' = ?').join(', ') + ' WHERE profile_id = ?')
+      .run(...keys.map(k => (k === 'updated_at' ? localStamp() : patch[k])), id);
+  }
+  return userSettings(id);
+}
+
+/**
+ * 老版本的通知/备份是团队级的（一份 settings 全队共用）。升级时搬给对应的人：
+ *   · 邮件开关 / 微信开关 → 每个人的同名开关
+ *   · 每日汇总的收件地址 → 邮箱与之相同的那个人（其他人不开，避免突然多收信）
+ *   · 自动备份（含收件邮箱、时间、整库开关）→ 统筹本人，别人不开
+ * 已经存在 user_settings 行的人跳过，所以重复跑也不会覆盖别人的选择。
+ */
+function seedUserSettings() {
+  // 注意：这个函数会在 open() 里被调用，此时 handle 那个 const 可能还没求值，直接用 db
+  if (!db) return 0;
+  const teams = db.prepare('SELECT * FROM settings WHERE COALESCE(per_user_migrated, 0) = 0').all();
+  if (!teams.length) return 0;
+  let n = 0;
+  const digestHour = (() => {
+    const h = Number(process.env.DIGEST_HOUR || 8);
+    return Number.isFinite(h) ? Math.max(0, Math.min(23, Math.round(h))) : 8;
+  })();
+  for (const s of teams) {
+    const teamId = Number(s.team_id);
+    if (!teamId) continue;
+    const profs = db.prepare('SELECT id, email, team_role FROM profiles WHERE team_id = ?').all(teamId);
+    const digestTo = String(s.digest_email || '').trim().toLowerCase();
+    for (const p of profs) {
+      const exists = db.prepare('SELECT 1 AS x FROM user_settings WHERE profile_id = ?').get(p.id);
+      if (exists) continue;
+      const isOwner = p.team_role === 'owner';
+      const digestOn = digestTo && p.email && String(p.email).trim().toLowerCase() === digestTo ? 1 : 0;
+      db.prepare(
+        'INSERT INTO user_settings (profile_id, team_id, notify_enabled, email_enabled, digest_enabled, digest_hour, ' +
+        'pushplus_token, auto_backup, backup_hour, backup_email, backup_full, last_backup_date, last_backup_at, ' +
+        'last_backup_note, last_digest_date, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+      ).run(p.id, teamId,
+        Number(s.notify_enabled) === 0 ? 0 : 1,
+        Number(s.email_enabled) === 1 ? 1 : 0,
+        digestOn, digestHour,
+        s.pushplus_token || null,
+        isOwner && Number(s.auto_backup) === 1 ? 1 : 0,
+        s.backup_hour === null || s.backup_hour === undefined ? 3 : Number(s.backup_hour),
+        isOwner ? String(s.backup_email || '') : '',
+        isOwner && Number(s.backup_full) === 1 ? 1 : 0,
+        isOwner ? (s.last_backup_date || null) : null,
+        isOwner ? (s.last_backup_at || null) : null,
+        isOwner ? (s.last_backup_note || null) : null,
+        digestOn ? (s.last_digest_date || null) : null,
+        localStamp());
+      n++;
+    }
+    db.prepare('UPDATE settings SET per_user_migrated = 1 WHERE id = ?').run(s.id);
+  }
+  return n;
 }
 
 /**
@@ -1189,5 +1319,6 @@ module.exports = {
   genTeamCode, newTeamCode, normCode, CODE_RE, ensureTeamSettings, seedMailAccount,
   newMemberCode, MEMBER_CODE_RE, backfillMemberCodes,
   USERNAME_RE, usernameError, autoUsername, backfillUsernames,
+  userSettings, saveUserSettings, seedUserSettings, USER_SETTING_DEFAULTS,
   normPhone, phoneError, PHONE_RE, isTeamAdmin, isOwner, todayStr
 };

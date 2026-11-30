@@ -38,20 +38,20 @@ const db = (token, q) => api('/api/db', q, token);
   ok(proj.json.data[0].active === true, '布尔字段返回 true 而不是 1');
 
   const tech = await db(admin, { table: 'profiles', action: 'insert', values: { name: '张工', role: 'tech', phone: '13800000001', email: 'zhang@example.com', password: '567890', color: '#0f9d76' } });
-  ok(tech.status === 200 && tech.json.data[0].id, '新增维修工');
+  ok(tech.status === 200 && tech.json.data[0].id, '新增维修人员');
   ok(!tech.json.data[0].pin_hash, '接口不回传 pin_hash');
   const techId = tech.json.data[0].id;
 
-  console.log('\n[3] 维修工登录后的权限边界');
+  console.log('\n[3] 维修人员登录后的权限边界');
   const tlogin = await api('/api/auth/login', { name: '张工', password: '567890' });
-  ok(tlogin.status === 200 && tlogin.json.user.role === 'tech', '维修工可用姓名+密码登录');
+  ok(tlogin.status === 200 && tlogin.json.user.role === 'tech', '维修人员可用姓名+密码登录');
   const token = tlogin.json.token;
 
   const tProj = await db(token, { table: 'projects', action: 'insert', values: { name: '偷偷加的项目' } });
-  ok(tProj.status === 403, '维修工不能建项目', tProj.json);
+  ok(tProj.status === 403, '维修人员不能建项目', tProj.json);
 
   const tSettings = await db(token, { table: 'settings', action: 'update', values: { digest_email: 'x@y.com' }, filters: [{ op: 'eq', col: 'id', val: 1 }] });
-  ok(tSettings.status === 403, '维修工不能改通知设置');
+  ok(tSettings.status === 403, '维修人员不能改通知设置');
 
   const tSelf = await db(token, { table: 'profiles', action: 'update', values: { phone: '13900000000' }, filters: [{ op: 'eq', col: 'id', val: techId }] });
   ok(tSelf.status === 200 && tSelf.json.data[0].phone === '13900000000', '可以改自己的手机号');
